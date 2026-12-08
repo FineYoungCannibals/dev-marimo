@@ -176,3 +176,12 @@ cython_debug/
 dev_notebooks
 notebooks
 nginx.conf
+
+# local-only agent/manager notes
+notes/
+
+# macOS noise
+.DS_Store
+
+# env files with secrets
+.env.*
