@@ -82,7 +82,12 @@ services:
       timeout: 3s
       retries: 3
     labels:
-      - "traefik.enable=true"
+      # Set TRAEFIK_ENABLE=false for pre-cutover test deploys (see README's
+      # "Pre-cutover test deploy (parallel run)") so this stack does not create
+      # a second router for the same Host rule while the old marimo stack is
+      # still running. traefik.enable=false makes Traefik ignore the container
+      # entirely, so the other traefik.* labels need no gating.
+      - "traefik.enable=${TRAEFIK_ENABLE:-true}"
       - "traefik.http.routers.marimohubtr.rule=Host(`marimo.trashcollector.dev`)"
       - "traefik.http.routers.marimohubtr.entrypoints=https"
       - "traefik.http.routers.marimohubtr.tls.certresolver=letsencrypt"
@@ -92,6 +97,7 @@ services:
       # - the authentik forward-auth middleware is GONE because the hub does
       #   native OIDC login itself now (double-auth would break the OIDC flow);
       # - with network_mode: host there is no container network to pin.
-      # Whether Traefik can actually reach the hub on :3000 depends on how YOUR
-      # Traefik is networked — see the "Traefik networking caveat" in README.md
-      # (pre-cutover check + fix options) before relying on this route.
+      # The droplet's Traefik is a containerized bridge container (confirmed),
+      # so it cannot reach the hub on :3000 without a fix — see the "Traefik
+      # networking caveat" in README.md (required fix + pre-cutover check)
+      # before relying on this route.

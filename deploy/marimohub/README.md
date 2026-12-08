@@ -58,38 +58,55 @@ Before deploying, all of this must exist:
    first boot if missing). It must stay on a single filesystem and must be
    backed up — see the cutover notes.
 5. **Firewall:** the hub binds `:3000` on the host's interfaces
-   (`network_mode: host`). Only 80/443 should be reachable from outside; if
-   Traefik itself runs on the host (not in a container), you can additionally
-   set `MARIMOHUB_BIND_HOST=127.0.0.1` in the stack env to keep `:3000` off the
-   external interfaces entirely.
+   (`network_mode: host`); keep the default `0.0.0.0` bind. Only 80/443 should
+   be reachable from outside — restrict `:3000` with the droplet's
+   firewall/tailnet as appropriate (exposure consideration: `:3000` listens on
+   the host's interfaces). Note that `MARIMOHUB_BIND_HOST=127.0.0.1` is **NOT
+   usable** in this deployment: the droplet's Traefik is a bridge-attached
+   container (confirmed — see the caveat below), so the hub must be reachable
+   from that container, and a loopback-only bind is unreachable from it even
+   with the `host.docker.internal` fix.
 
-### Traefik networking caveat
+### Traefik networking caveat — fix required (confirmed)
 
-Traefik's docker provider resolves host-networked containers by looking up
-`host.docker.internal` on the Traefik container, falling back to `127.0.0.1` if
-that lookup fails — and the fallback only works if Traefik **itself** runs on
-the host network. If your Traefik is a bridge-networked container without a
-`host.docker.internal` mapping (which the old marimo stack's bridge + `dev_lab`
-setup suggests is possible), Traefik **cannot** reach the hub at `:3000` and the
-cutover fails at the routing step (502/404 on `marimo.trashcollector.dev`).
+**Confirmed (2026-12-08): the droplet's Traefik runs INSIDE A CONTAINER**
+(Portainer-managed, bridge-attached to the `dev_lab` network — the old marimo
+stack's `traefik.docker.network=dev_lab` label shows this). So the reachability
+problem is expected, not merely possible: Traefik's docker provider resolves
+host-networked containers by looking up `host.docker.internal` on the Traefik
+container, falling back to `127.0.0.1` if that lookup fails — and the fallback
+only works if Traefik **itself** runs on the host network. A bridge-networked
+Traefik container without a `host.docker.internal` mapping **cannot** reach the
+hub at `:3000`, and the cutover fails at the routing step (502/404 on
+`marimo.trashcollector.dev`).
+
+**Recommended fix (primary):** add this to the Traefik container/stack in
+Portainer and redeploy Traefik:
+
+```yaml
+extra_hosts: ["host.docker.internal:host-gateway"]
+```
+
+That maps `host.docker.internal` to the droplet's gateway inside the Traefik
+container, so it can reach the host-networked hub on the host address.
+
+Alternatives, if you'd rather not touch the Traefik stack:
+
+- run Traefik on host networking — the `127.0.0.1` fallback then works; or
+- add a Traefik file-provider static route for this service pointing at
+  `<droplet-address>:3000`.
+
+This stack works with any of the three.
 
 **Check before cutting over** (once the hub is deployed, before pointing the
-team at the hostname): from the Traefik container or the host,
+team at the hostname — this is validation checklist step 1): from the Traefik
+container or the host,
 
 ```sh
 curl -f http://<droplet-address>:3000/api/health
 ```
 
-must respond. If it doesn't, apply one of:
-
-- add `extra_hosts: ["host.docker.internal:host-gateway"]` to the Traefik
-  container/stack;
-- run Traefik on host networking; or
-- add a Traefik file-provider static route for this service pointing at
-  `<droplet-address>:3000`.
-
-This stack works with any of the three — which applies depends on how your
-Traefik is actually deployed, which is not defined in this repo.
+must respond. If it doesn't, apply one of the fixes above before going further.
 
 ## Deploy with Portainer
 
@@ -97,6 +114,45 @@ Traefik is actually deployed, which is not defined in this repo.
 2. Fill the environment from `.env_template` (or place a filled `.env` at
    `/opt/docker/marimohub/.env`).
 3. Deploy. First boot pulls the sandbox image and runs a compute `preflight_check`.
+
+## Pre-cutover test deploy (parallel run)
+
+Optional: stand this stack up **alongside** the still-running old marimo stack
+without touching prod routing. The old stack serves `:2718` and the hub binds
+`:3000`, so they coexist on the droplet. Deploy with `TRAEFIK_ENABLE=false` in
+the stack env so Traefik ignores this container entirely — no second router for
+the same `marimo.trashcollector.dev` Host rule is created while the old stack's
+router is live. Fill the stack env from `.env_template` as usual (the compose
+fails fast on missing values; dummy OIDC values are fine for a test run).
+
+Use a **throwaway storage root** for the test (e.g.
+`MARIMOHUB_STORAGE_ROOT=/opt/docker/marimohub/storage-test`) so the prod
+storage directory stays untouched, and tear the test stack down when done. This
+doesn't change the cutover plan — cutover is still the single stack swap below.
+
+What CAN be validated in parallel mode:
+
+- hub health on `:3000`: `curl -f http://<droplet-address>:3000/api/health`
+  from the host;
+- Traefik → hub reachability (the caveat check above) from the Traefik
+  container — i.e. whether the `extra_hosts` fix works;
+- sandbox image pull and the compute `preflight_check` in the startup logs;
+- storage layout: `find /opt/docker/marimohub/storage-test -type f` shows
+  `_system/…` and `projects/…` files.
+
+What CANNOT be validated in parallel mode:
+
+- full OIDC sign-in end-to-end. The Authentik redirect URI is
+  `https://marimo.trashcollector.dev/api/auth/callback`, which still routes to
+  the old stack. That requires the cutover window itself: stop the old stack
+  (don't delete — instant rollback), deploy this stack with Traefik enabled,
+  and run the full validation checklist; the cutover procedure below covers it.
+- kernel container launch. Launching a kernel requires an authenticated
+  session, and OIDC sign-in cannot complete while the prod hostname still
+  routes to the old stack (previous bullet). Kernel launch is therefore
+  validated during the cutover window instead — validation checklist step 5,
+  immediately after OIDC login succeeds, with the old stack stopped-but-not-
+  deleted for instant rollback.
 
 ## Validation checklist
 
@@ -121,7 +177,9 @@ Adapted from marimohub's single-instance deploy doc:
 ## Cutover procedure
 
 The existing `marimo.trashcollector.dev` CNAME is reused — this is a single
-Portainer stack swap on the same hostname. There is no parallel run.
+Portainer stack swap on the same hostname. There is no parallel run: the
+optional pre-cutover test deploy above is validation-only (`TRAEFIK_ENABLE=false`,
+throwaway storage root, serves no team traffic) and does not change this plan.
 
 1. **Back up first.** Snapshot/copy the old stack's bind-mounted notebooks path
    (`/opt/docker/marimo/dev_notebooks` on the droplet). Nothing backs it up
