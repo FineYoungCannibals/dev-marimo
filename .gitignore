@@ -176,3 +176,9 @@ cython_debug/
 dev_notebooks
 notebooks
 nginx.conf
+
+# local-only agent/manager notes
+notes/
+
+# env files with secrets
+.env.*
