@@ -63,6 +63,34 @@ Before deploying, all of this must exist:
    set `MARIMOHUB_BIND_HOST=127.0.0.1` in the stack env to keep `:3000` off the
    external interfaces entirely.
 
+### Traefik networking caveat
+
+Traefik's docker provider resolves host-networked containers by looking up
+`host.docker.internal` on the Traefik container, falling back to `127.0.0.1` if
+that lookup fails — and the fallback only works if Traefik **itself** runs on
+the host network. If your Traefik is a bridge-networked container without a
+`host.docker.internal` mapping (which the old marimo stack's bridge + `dev_lab`
+setup suggests is possible), Traefik **cannot** reach the hub at `:3000` and the
+cutover fails at the routing step (502/404 on `marimo.trashcollector.dev`).
+
+**Check before cutting over** (once the hub is deployed, before pointing the
+team at the hostname): from the Traefik container or the host,
+
+```sh
+curl -f http://<droplet-address>:3000/api/health
+```
+
+must respond. If it doesn't, apply one of:
+
+- add `extra_hosts: ["host.docker.internal:host-gateway"]` to the Traefik
+  container/stack;
+- run Traefik on host networking; or
+- add a Traefik file-provider static route for this service pointing at
+  `<droplet-address>:3000`.
+
+This stack works with any of the three — which applies depends on how your
+Traefik is actually deployed, which is not defined in this repo.
+
 ## Deploy with Portainer
 
 1. Stacks → Add stack → from this repository, path `deploy/marimohub`.
@@ -74,18 +102,21 @@ Before deploying, all of this must exist:
 
 Adapted from marimohub's single-instance deploy doc:
 
-1. `curl -f https://marimo.trashcollector.dev/api/health` returns OK (and the
+1. **Traefik → hub reachability** (see the "Traefik networking caveat" above):
+   `curl -f http://<droplet-address>:3000/api/health` from the Traefik
+   container or host. If this fails, fix routing before going further.
+2. `curl -f https://marimo.trashcollector.dev/api/health` returns OK (and the
    container healthcheck goes green).
-2. Startup logs (`docker logs <hub container>`): the `compute` `preflight_check`
+3. Startup logs (`docker logs <hub container>`): the `compute` `preflight_check`
    is NOT a failure (a missing docker CLI or unmounted socket prints one with
    the fix). A **non-fatal** warning that `fs` storage enforces conditional
    writes within one process is expected — it's the single-replica reminder.
-3. Sign in through Authentik.
-4. Create a project + notebook, start a kernel — a sandbox container appears in
+4. Sign in through Authentik.
+5. Create a project + notebook, start a kernel — a sandbox container appears in
    `docker ps`, published on `127.0.0.1:<port>` only.
-5. `find /opt/docker/marimohub/storage -type f` shows `_system/…` and
+6. `find /opt/docker/marimohub/storage -type f` shows `_system/…` and
    `projects/…` files.
-6. Restart the hub container; the notebook survives.
+7. Restart the hub container; the notebook survives.
 
 ## Cutover procedure
 

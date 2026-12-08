@@ -91,5 +91,7 @@ services:
       # labels here on purpose:
       # - the authentik forward-auth middleware is GONE because the hub does
       #   native OIDC login itself now (double-auth would break the OIDC flow);
-      # - with network_mode: host there is no container network to pin —
-      #   Traefik reaches the hub at the host's address on :3000.
+      # - with network_mode: host there is no container network to pin.
+      # Whether Traefik can actually reach the hub on :3000 depends on how YOUR
+      # Traefik is networked — see the "Traefik networking caveat" in README.md
+      # (pre-cutover check + fix options) before relying on this route.
