@@ -180,5 +180,8 @@ nginx.conf
 # local-only agent/manager notes
 notes/
 
+# macOS noise
+.DS_Store
+
 # env files with secrets
 .env.*
