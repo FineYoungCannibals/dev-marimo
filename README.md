@@ -4,6 +4,10 @@ A self-hosted [marimo](https://marimo.io) notebook server, run in Docker. Dev
 and prod use the same image and the same layout so the experience matches in
 both places.
 
+> **marimohub migration (in evaluation):** `sandbox/` holds a sandbox image for
+> marimohub notebook kernels (this team's deps on marimohub's reference base) —
+> see [`sandbox/README.md`](sandbox/README.md). Unrelated to the server below.
+
 ## Layout
 
 - `notebooks/` — your marimo notebooks. `notebooks/utils` is on `PYTHONPATH`
