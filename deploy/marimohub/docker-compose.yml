@@ -72,6 +72,13 @@ services:
       MARIMOHUB_AUTH_SESSION_SECRET: ${MARIMOHUB_AUTH_SESSION_SECRET:?generate with openssl rand -base64 32}
       # REQUIRED allowlist of verified-email domains.
       MARIMOHUB_AUTH_ALLOWED_EMAIL_DOMAINS: ${MARIMOHUB_AUTH_ALLOWED_EMAIL_DOMAINS:?set the allowed email domains in the stack env}
+      # email_verified claim handling: `required` (default — claim must be
+      # present and true) or `trusted-issuer` (an ABSENT claim is tolerated;
+      # a present-and-false claim is rejected under either policy). Authentik
+      # >=2025.10 sends email_verified: false by default — fix that on the
+      # Authentik side with a custom email scope mapping (README prereq 2);
+      # trusted-issuer is a safety net for a missing claim.
+      MARIMOHUB_AUTH_OIDC_EMAIL_VERIFICATION: ${MARIMOHUB_AUTH_OIDC_EMAIL_VERIFICATION:-required}
       # Comma-separated operator emails granted admin on every project.
       MARIMOHUB_SUPER_ADMINS: ${MARIMOHUB_SUPER_ADMINS:-}
     healthcheck:

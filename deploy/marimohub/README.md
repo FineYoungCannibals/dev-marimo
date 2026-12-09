@@ -48,10 +48,16 @@ Before deploying, all of this must exist:
    - Confidential client; copy the client ID + secret into the stack env.
    - The issuer is Authentik's per-application OIDC URL
      (`https://<authentik-host>/application/o/<app-slug>/`).
-   - Users' emails must be verified and within
-     `MARIMOHUB_AUTH_ALLOWED_EMAIL_DOMAINS`. If sign-in fails on the
-     `email_verified` claim (Authentik doesn't always send it), set
-     `MARIMOHUB_AUTH_OIDC_EMAIL_VERIFICATION=trusted-issuer` in the stack env.
+   - Users' emails must be within `MARIMOHUB_AUTH_ALLOWED_EMAIL_DOMAINS`, and
+     the hub requires the IdP to assert the email is verified. Authentik
+     >=2025.10 sends `email_verified: false` from its default email scope
+     mapping, and the hub rejects a present-and-false claim under ANY policy.
+     Fix it on the Authentik side: create a custom Scope Mapping named `email`
+     returning `{"email": request.user.email, "email_verified": True}`
+     (Customization → Property Mappings) and assign it to this provider ONLY.
+     `MARIMOHUB_AUTH_OIDC_EMAIL_VERIFICATION=trusted-issuer` (stack env;
+     wired through compose) only forgives an ABSENT claim — keep it as a
+     safety net.
 3. **Session secret:** generate with `openssl rand -base64 32` into
    `MARIMOHUB_AUTH_SESSION_SECRET`.
 4. **Storage root:** `/opt/docker/marimohub/storage` on the droplet (created on
