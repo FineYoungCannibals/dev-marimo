@@ -71,41 +71,41 @@ Before deploying, all of this must exist:
    backed up — see the cutover notes.
 5. **Firewall:** the hub binds `:3000` on all of blackmesa-services' interfaces
    (`network_mode: host`); keep the default `0.0.0.0` bind. It must be reachable
-   from the Traefik container on blackmesa at blackmesa-services' tailnet/LAN IP;
+   from the Traefik container over the `dev_lab` bridge gateway (`172.21.0.1`);
    restrict `:3000` with the tailnet/firewall as appropriate (exposure
    consideration: `:3000` listens on the host's interfaces).
    `MARIMOHUB_BIND_HOST=127.0.0.1` is test-deploy-only hardening — do NOT set it
-   at cutover (Traefik is cross-host; see "Traefik networking" below).
+   at cutover (Traefik could not reach the hub; see "Traefik networking" below).
 
-### Traefik networking — cross-host topology (confirmed)
+### Traefik networking — same host, host-mode hub (confirmed)
 
-**Confirmed (2026-12-09): Traefik runs on a DIFFERENT host than the hub.** The
-"blackmesa" droplet runs a container hosting Traefik + Let's Encrypt; the hub
-stack deploys on "blackmesa-services" (where the old marimo stack runs), bound
-to `:3000` on all interfaces (`0.0.0.0` default). Traefik routes
-`marimo.trashcollector.dev` cross-host to the hub at blackmesa-services'
-tailnet/LAN address:3000. (The old same-host advice —
-`extra_hosts: ["host.docker.internal:host-gateway"]` on the Traefik container —
-does NOT apply here; that trick is for reaching a host-networked service on the
-same host.)
+**Confirmed (2026-12-10): Traefik runs on the SAME host as the hub.** The
+Traefik container (`traefik-traefik-1`) sits on the external `dev_lab` network
+and discovers services through the local `docker.sock`; every other service is
+routed by its `dev_lab` container IP.
 
-**Open item, deferred to the cutover window by design:** Traefik's docker
-provider watches the LOCAL docker daemon, so it cannot see containers on
-blackmesa-services. Whatever mechanism currently routes the old marimo stack
-(also on blackmesa-services, `:2718`) from Traefik must be the mechanism that
-routes the hub too. Verify during the cutover window that Traefik routes
-`marimo.trashcollector.dev` → blackmesa-services:3000 the same way it routes
-the old stack today. This is the ONLY unvalidated item in this deploy.
+The hub is the exception. It must use `network_mode: host` (kernels publish on
+the host's `127.0.0.1` and the hub dials them there), and Docker does not allow
+a host-mode container to also join `networks: dev_lab`. A host-mode container
+has no `dev_lab` IP, so with a plain `loadbalancer.server.port` label Traefik
+registers the backend as `http://127.0.0.1:3000` — Traefik's OWN loopback —
+and every request 502s.
 
-**Reachability check** (validation checklist step 1): from the Traefik
-container on blackmesa,
+The fix is in `docker-compose.yml`: the label
+`traefik.http.services.marimohubtr.loadbalancer.server.url=http://172.21.0.1:3000`
+points Traefik at the `dev_lab` bridge gateway, which is the host as seen from
+`dev_lab`; the hub answers there. If `dev_lab` is ever recreated with a
+different subnet, update that address.
+
+**Reachability check** (validation checklist step 1): from the host,
 
 ```sh
-curl -f http://<blackmesa-services-address>:3000/api/health
+docker exec traefik-traefik-1 wget -qO- http://172.21.0.1:3000/api/health
 ```
 
-must respond. If it doesn't, fix the network path (tailnet/firewall) before
-going further.
+must respond (verified OK 2026-12-10). If it doesn't, the host firewall is
+most likely blocking the `dev_lab` bridge → host path on `:3000`; allow
+`172.21.0.0/16` to `:3000`.
 
 ## Deploy with Portainer
 
@@ -134,11 +134,10 @@ What CAN be validated in parallel mode:
 
 - hub health on `:3000`: `curl -f http://<blackmesa-services-address>:3000/api/health`
   from the host;
-- network reachability from the Traefik container (on blackmesa) to
-  blackmesa-services:3000 — `curl -f http://<blackmesa-services-address>:3000/api/health`
-  from the Traefik container. This creates no router, so it's safe in parallel
-  mode; the actual Traefik router swap is the cutover-window item (see
-  "Traefik networking" above). (Factual note: the actual test deploy ran with
+- network reachability from the Traefik container to the hub —
+  `docker exec traefik-traefik-1 wget -qO- http://172.21.0.1:3000/api/health`.
+  This creates no router, so it's safe in parallel mode (see "Traefik
+  networking" above). (Factual note: the actual test deploy ran with
   `TRAEFIK_ENABLE=false` and was reached via `tailscale serve`, so Traefik
   routing was never exercised there — by design).
 - sandbox image pull and the compute `preflight_check` in the startup logs;
@@ -163,10 +162,9 @@ What CANNOT be validated in parallel mode:
 
 Adapted from marimohub's single-instance deploy doc:
 
-1. **Traefik → hub reachability** (cross-host; see "Traefik networking" above):
-   from the Traefik container on blackmesa,
-   `curl -f http://<blackmesa-services-address>:3000/api/health`. If this
-   fails, fix the network path before going further.
+1. **Traefik → hub reachability** (see "Traefik networking" above): from the
+   host, `docker exec traefik-traefik-1 wget -qO- http://172.21.0.1:3000/api/health`.
+   If this fails, fix the network path before going further.
 2. `curl -f https://marimo.trashcollector.dev/api/health` returns OK (and the
    container healthcheck goes green).
 3. Startup logs (`docker logs <hub container>`): the `compute` `preflight_check`
@@ -207,19 +205,36 @@ no user data yet, so nothing is lost.
 
 ## Upgrades
 
-Bump the base tag in `Dockerfile` (and the `image:` tag in the compose file to
-match), rebuild/pull, and `docker compose up -d` (or redeploy the Portainer
-stack). Single replica = a few seconds of downtime; data on the storage root is
-untouched.
+Images are built by the **"Build and push hub/sandbox images"** workflow
+(Actions tab → *Run workflow*, `.github/workflows/build-images.yml`). It is
+manual-only. Run it from `main` after the change is merged. Pick `hub` or
+`sandbox` (not `both` unless both changed) and fill in only that image's
+version field. If the tag already exists in GHCR the workflow pushes
+`<version>-1`, `-2`, ... instead, and the run log ends with a
+`PUSHED: <image>:<tag>` line. **Use the tag from that line, not the one you
+typed.**
 
-**Sandbox image updates = new-tag workflow.** The docker compute backend has NO
-always-pull (that's Kubernetes-only) — `docker run` pulls only when the image
-is not already local. So NEVER rebuild the same tag in place: the local image
-goes stale and won't refresh. Procedure: push a NEW version tag → bump
-`MARIMOHUB_COMPUTE_IMAGE` in the Portainer stack env → redeploy → the hub
-auto-pulls the new tag. To change kernel dependencies, update
-`sandbox/Dockerfile` and follow this workflow (tag convention per
-`sandbox/README.md`).
+The docker compute backend has NO always-pull (that's Kubernetes-only) —
+`docker run` pulls only when the image is not already local — so NEVER rebuild
+a tag in place. Every change gets a NEW tag; the workflow enforces this.
+
+**Upgrading the hub** (new upstream marimohub version, e.g. 0.7.5):
+1. In one PR: change `FROM ghcr.io/marimo-team/marimohub:X.Y.Z` in `Dockerfile`
+   and the `image: ...dev-marimo-hub:X.Y.Z` tag in `docker-compose.yml`; merge.
+2. Run the workflow: `image=hub`, `hub_version=X.Y.Z`.
+3. In Portainer, redeploy the stack (it pulls the new tag; the `ghcr.io`
+   registry credential for the private hub package must exist in Portainer).
+   Single replica = a few seconds of downtime; the storage root is untouched.
+
+**Updating the sandbox image** (new marimo/Python base, or changed kernel deps):
+1. In one PR: change the `FROM ghcr.io/marimo-team/marimo-sandbox:<tag>` and/or
+   the dependency list in `sandbox/Dockerfile`; merge.
+2. Run the workflow: `image=sandbox`, `sandbox_version=py<python>-marimo<marimo>`
+   (e.g. `py3.13-marimo0.26.2`; convention in `sandbox/README.md`). If only deps
+   changed, reuse the same value and let the workflow add the `-1` suffix.
+3. In Portainer, set `MARIMOHUB_COMPUTE_IMAGE` in the stack env to the tag from
+   the `PUSHED:` line, and redeploy. Kernels launched afterwards pull the new
+   image automatically (the package is public).
 
 ## Notes / cautions
 
