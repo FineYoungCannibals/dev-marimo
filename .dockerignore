@@ -1,0 +1,15 @@
+# Keep secrets and local state out of every image build context.
+# The sandbox image is PUBLIC (ghcr.io/fineyoungcannibals/dev-marimo-sandbox):
+# anything that lands in its layers is world-readable. Neither Dockerfile
+# currently COPYs from the context; this is a guard against a future COPY . .
+.git
+.github
+.claude
+.env
+.env.*
+.env_template
+.venv
+.DS_Store
+notes
+__pycache__
+*.pyc

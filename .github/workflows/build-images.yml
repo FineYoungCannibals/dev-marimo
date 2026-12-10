@@ -1,0 +1,195 @@
+# Manual-trigger image builds for the marimohub deployment (replaces the old
+# auto-build-on-main docker-publish.yml for the retired old-app image).
+#
+# - workflow_dispatch ONLY: no push/pull_request triggers. The operator picks
+#   the image (hub / sandbox / both) and the version tag(s) in the Run
+#   Workflow form.
+# - Builds:
+#     hub     -> root Dockerfile  -> ghcr.io/fineyoungcannibals/dev-marimo-hub
+#     sandbox -> sandbox/Dockerfile -> ghcr.io/fineyoungcannibals/dev-marimo-sandbox
+#   Both are pushed as linux/amd64 (the droplet is x86_64; the runner is arm64).
+# - Tagging = "Scheme A" (user-pick-version + auto-suffix): the operator picks
+#   the version (e.g. 0.7.4); if that exact tag already exists in GHCR the
+#   workflow appends -1, -2, ... until it finds a free tag. This enforces the
+#   "never rebuild the same tag in place" rule by construction — the hub's
+#   docker compute backend has no always-pull, so a same-tag rebuild would
+#   leave a stale local image on the droplet.
+# - SANDBOX BRANCH LIMITATION: sandbox/Dockerfile only exists on develop (it
+#   arrives on this branch when PR #18 merges). A sandbox/both run on a branch
+#   without it fails fast with a clear message instead of a confusing docker
+#   error.
+#
+# Tag-existence check: `gh api` against the GitHub Packages REST API
+# (/orgs/{owner}/packages/container/{pkg}/versions; the owner is an org). Chosen over raw GHCR
+# registry calls because GITHUB_TOKEN auth is already wired into the runner,
+# and the API returns every version's tags in one paginated JSON response.
+# See the "Compute tag" steps for the edge-case notes (pagination, deleted
+# versions).
+
+name: Build and push hub/sandbox images
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Which image to build
+        type: choice
+        options:
+          - hub
+          - sandbox
+          - both
+        default: hub
+      hub_version:
+        description: 'Hub image tag/version to build, e.g. 0.7.4 (required for hub/both)'
+        type: string
+        required: false
+      sandbox_version:
+        description: 'FULL compound sandbox tag, e.g. py3.13-marimo0.26.1 (required for sandbox/both)'
+        type: string
+        required: false
+
+env:
+  # GHCR package paths are always lowercase (repo owner is FineYoungCannibals).
+  HUB_IMAGE: ghcr.io/fineyoungcannibals/dev-marimo-hub
+  SANDBOX_IMAGE: ghcr.io/fineyoungcannibals/dev-marimo-sandbox
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        env:
+          IMAGE: ${{ inputs.image }}
+          HUB_VERSION: ${{ inputs.hub_version }}
+          SANDBOX_VERSION: ${{ inputs.sandbox_version }}
+        run: |
+          set -euo pipefail
+          if [ "$IMAGE" = "hub" ] || [ "$IMAGE" = "both" ]; then
+            if [ -z "$HUB_VERSION" ]; then
+              echo "::error::hub_version is required when image is '$IMAGE'"
+              exit 1
+            fi
+          fi
+          if [ "$IMAGE" = "sandbox" ] || [ "$IMAGE" = "both" ]; then
+            if [ -z "$SANDBOX_VERSION" ]; then
+              echo "::error::sandbox_version is required when image is '$IMAGE'"
+              exit 1
+            fi
+          fi
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v3
+
+      # --- Hub tag (Scheme A) ---
+      - name: Compute hub tag
+        if: inputs.image == 'hub' || inputs.image == 'both'
+        env:
+          VERSION: ${{ inputs.hub_version }}
+        run: |
+          set -euo pipefail
+          # Fetch ALL versions of the package (paginated) and collect every
+          # tag they carry. Edge cases handled:
+          # - pagination: follow Link headers until exhausted (per_page=100);
+          # - a version with NO tags (unversioned push) contributes nothing;
+          # - deleted versions are absent from this API, so a deleted tag's
+          #   name is treated as free — GHCR allows re-pushing it.
+          # --paginate --slurp yields an array of pages, each page an array of
+          # versions; flatten both levels and extract tags.
+          tags=$(gh api --paginate --slurp \
+            "/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/dev-marimo-hub/versions?per_page=100" \
+            | jq -r '.[] | .[] | .metadata.container.tags[]?')
+          candidate="$VERSION"
+          n=1
+          while printf '%s\n' "$tags" | grep -qxF "$candidate"; do
+            if [ "$n" -gt 99 ]; then
+              echo "::error::Tags $VERSION through $VERSION-99 all exist for $HUB_IMAGE — refusing to guess further"
+              exit 1
+            fi
+            candidate="${VERSION}-${n}"
+            n=$((n + 1))
+          done
+          echo "HUB_TAG=$candidate" >> "$GITHUB_ENV"
+          echo "Hub tag will be: $candidate"
+
+      # --- Sandbox tag (Scheme A) ---
+      - name: Compute sandbox tag
+        if: inputs.image == 'sandbox' || inputs.image == 'both'
+        env:
+          VERSION: ${{ inputs.sandbox_version }}
+        run: |
+          set -euo pipefail
+          # Same scheme as the hub tag step (see comments there).
+          tags=$(gh api --paginate --slurp \
+            "/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/dev-marimo-sandbox/versions?per_page=100" \
+            | jq -r '.[] | .[] | .metadata.container.tags[]?')
+          candidate="$VERSION"
+          n=1
+          while printf '%s\n' "$tags" | grep -qxF "$candidate"; do
+            if [ "$n" -gt 99 ]; then
+              echo "::error::Tags $VERSION through $VERSION-99 all exist for $SANDBOX_IMAGE — refusing to guess further"
+              exit 1
+            fi
+            candidate="${VERSION}-${n}"
+            n=$((n + 1))
+          done
+          echo "SANDBOX_TAG=$candidate" >> "$GITHUB_ENV"
+          echo "Sandbox tag will be: $candidate"
+
+      # --- Guard: sandbox/Dockerfile must exist on this branch/commit ---
+      - name: Check sandbox/Dockerfile exists
+        if: inputs.image == 'sandbox' || inputs.image == 'both'
+        run: |
+          set -euo pipefail
+          if [ ! -f sandbox/Dockerfile ]; then
+            echo "::error::sandbox/Dockerfile not found on this branch — the sandbox image can only be built from a branch/commit that contains sandbox/ (e.g. develop after PR #18 merges)."
+            exit 1
+          fi
+
+      - name: Build and push hub image
+        if: inputs.image == 'hub' || inputs.image == 'both'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          platforms: linux/amd64
+          builder: ${{ steps.buildx.outputs.name }}
+          tags: ${{ env.HUB_IMAGE }}:${{ env.HUB_TAG }}
+
+      - name: Build and push sandbox image
+        if: inputs.image == 'sandbox' || inputs.image == 'both'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: sandbox/Dockerfile
+          push: true
+          platforms: linux/amd64
+          builder: ${{ steps.buildx.outputs.name }}
+          tags: ${{ env.SANDBOX_IMAGE }}:${{ env.SANDBOX_TAG }}
+
+      - name: Report pushed tags
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.image }}" = "hub" ] || [ "${{ inputs.image }}" = "both" ]; then
+            echo "PUSHED: ${HUB_IMAGE}:${HUB_TAG}"
+          fi
+          if [ "${{ inputs.image }}" = "sandbox" ] || [ "${{ inputs.image }}" = "both" ]; then
+            echo "PUSHED: ${SANDBOX_IMAGE}:${SANDBOX_TAG}"
+          fi
+          echo "Use the tag(s) above for Portainer's MARIMOHUB_COMPUTE_IMAGE (sandbox) / hub image field."
