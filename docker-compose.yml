@@ -98,14 +98,20 @@ services:
       - "traefik.http.routers.marimohubtr.rule=Host(`marimo.trashcollector.dev`)"
       - "traefik.http.routers.marimohubtr.entrypoints=https"
       - "traefik.http.routers.marimohubtr.tls.certresolver=letsencrypt"
-      - "traefik.http.services.marimohubtr.loadbalancer.server.port=3000"
+      # Explicit backend URL instead of `server.port`. A host-network container has
+      # no dev_lab IP, so with `server.port` Traefik's docker provider falls back to
+      # http://127.0.0.1:3000 — which, inside the Traefik container, is Traefik's
+      # own loopback (502). 172.21.0.1 is the dev_lab bridge gateway = the host as
+      # seen from dev_lab; the hub (host mode, binds *:3000) answers there. If the
+      # dev_lab network is ever recreated with a different subnet, update this.
+      # Needs MARIMOHUB_BIND_HOST unset (do NOT bind the hub to 127.0.0.1).
+      - "traefik.http.services.marimohubtr.loadbalancer.server.url=http://172.21.0.1:3000"
       # NOTE: no `traefik.docker.network=dev_lab` / `traefik.http.routers.*.middlewares=authentik@docker`
       # labels here on purpose:
       # - the authentik forward-auth middleware is GONE because the hub does
       #   native OIDC login itself now (double-auth would break the OIDC flow);
-      # - with network_mode: host there is no container network to pin.
-      # Traefik runs on a DIFFERENT host (blackmesa) than this stack
-      # (blackmesa-services), so the hub must bind non-loopback and be
-      # reachable at blackmesa-services:3000; how Traefik discovers/routes
-      # cross-host is a cutover-window verification item — see "Traefik
-      # networking" in README.md.
+      # - with network_mode: host there is no container network to pin, and a
+      #   host-mode container cannot also join `networks: dev_lab` (Docker rejects
+      #   the combination).
+      # Traefik (traefik-traefik-1, dev_lab) is on the SAME host as this stack —
+      # it discovers containers through the local docker.sock.
