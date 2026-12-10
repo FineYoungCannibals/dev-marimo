@@ -1,0 +1,110 @@
+# --------- marimohub prod stack (Portainer) ----------
+# Single-instance marimohub: fs storage + docker compute backend (one container
+# per kernel), native OIDC auth against Authentik, served at
+# https://marimo.trashcollector.dev. See README.md in this directory for the
+# cutover procedure and prerequisites.
+#
+# Portainer stack: create from this repo, path deploy/marimohub, and fill the
+# stack environment from .env_template (copy it to .env next to this file, or
+# paste the variables into the Portainer stack editor).
+#
+# NETWORKING NOTE — this stack uses `network_mode: host`, unlike the previous
+# marimo stack (bridge + dev_lab). It is required by the docker compute backend:
+# kernels are created on the host daemon with their ports published on the host's
+# 127.0.0.1, and the hub dials those kernel URLs (http://localhost:<port>) from
+# inside its own process. A bridge-networked container cannot reach the host's
+# loopback, so the hub must share the host network namespace (this is exactly the
+# shape in marimohub docs/deploying/single-instance.md). Consequence: the hub
+# binds :3000 on the host's interfaces — keep the firewall to 80/443 only.
+
+services:
+  hub:
+    # Derived image: published hub + static docker CLI (see Dockerfile).
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/fineyoungcannibals/dev-marimo-hub:0.7.4
+    restart: unless-stopped
+    network_mode: host
+    # Maintenance drain budget (MARIMOHUB_SHUTDOWN_TIMEOUT_SECONDS, 120s with
+    # maintenance on) + 20s cleanup — per marimohub docs.
+    stop_grace_period: 140s
+    volumes:
+      # fs storage root — THE ONLY COPY of the notebooks (hub is source of
+      # truth). Keep it backed up; see README.md.
+      - ${MARIMOHUB_STORAGE_ROOT:-/opt/docker/marimohub/storage}:/var/lib/marimohub
+      # Root-equivalent on the host; only this container gets it.
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # --- Storage: fs backend, root directory on this machine ---
+      MARIMOHUB_STORAGE_BACKEND: fs
+      MARIMOHUB_STORAGE_FS_ROOT: /var/lib/marimohub
+
+      # --- Compute: one kernel container per notebook on this host ---
+      MARIMOHUB_COMPUTE_BACKEND: docker
+      MARIMOHUB_COMPUTE_IMAGE: ${MARIMOHUB_COMPUTE_IMAGE:?set MARIMOHUB_COMPUTE_IMAGE (sandbox image ref) in the stack env}
+      # Kernel URL hostname the hub dials; kernel ports stay on loopback.
+      MARIMOHUB_COMPUTE_DOCKER_HOST: localhost
+      MARIMOHUB_COMPUTE_DOCKER_BIND_HOST: 127.0.0.1
+
+      # --- Kernel exposure: proxied through the hub (no wildcard DNS) ---
+      # Required boot gate: proxies untrusted notebook code same-origin with
+      # the app (XSS-capable). ACCEPTED because this is a trusted internal
+      # team deployment only — do not enable for untrusted users.
+      MARIMOHUB_SANDBOX_EXPOSURE: proxy
+      MARIMOHUB_SANDBOX_PROXY_ACK_UNTRUSTED: "true"
+
+      # --- App ---
+      MARIMOHUB_APP_BASE_URL: ${MARIMOHUB_APP_BASE_URL:-https://marimo.trashcollector.dev}
+      # The single replica also runs background maintenance.
+      MARIMOHUB_RUN_MAINTENANCE: "true"
+
+      # --- Auth: native OIDC against Authentik ---
+      # Replaces the old Traefik forward-auth middleware; the hub now owns
+      # login itself. Register the client in Authentik with redirect URI
+      # https://marimo.trashcollector.dev/api/auth/callback.
+      MARIMOHUB_AUTH_BACKEND: oidc
+      MARIMOHUB_AUTH_OIDC_ISSUER: ${MARIMOHUB_AUTH_OIDC_ISSUER:?set the Authentik OIDC issuer in the stack env}
+      MARIMOHUB_AUTH_OIDC_CLIENT_ID: ${MARIMOHUB_AUTH_OIDC_CLIENT_ID:?set the Authentik OIDC client id in the stack env}
+      MARIMOHUB_AUTH_OIDC_CLIENT_SECRET: ${MARIMOHUB_AUTH_OIDC_CLIENT_SECRET:?set the Authentik OIDC client secret in the stack env}
+      MARIMOHUB_AUTH_OIDC_REDIRECT_URI: ${MARIMOHUB_AUTH_OIDC_REDIRECT_URI:-https://marimo.trashcollector.dev/api/auth/callback}
+      # Signs the session cookie (HS256, >=32 bytes): openssl rand -base64 32
+      MARIMOHUB_AUTH_SESSION_SECRET: ${MARIMOHUB_AUTH_SESSION_SECRET:?generate with openssl rand -base64 32}
+      # REQUIRED allowlist of verified-email domains.
+      MARIMOHUB_AUTH_ALLOWED_EMAIL_DOMAINS: ${MARIMOHUB_AUTH_ALLOWED_EMAIL_DOMAINS:?set the allowed email domains in the stack env}
+      # email_verified claim handling: `required` (default — claim must be
+      # present and true) or `trusted-issuer` (an ABSENT claim is tolerated;
+      # a present-and-false claim is rejected under either policy). Authentik
+      # >=2025.10 sends email_verified: false by default — fix that on the
+      # Authentik side with a custom email scope mapping (README prereq 2);
+      # trusted-issuer is a safety net for a missing claim.
+      MARIMOHUB_AUTH_OIDC_EMAIL_VERIFICATION: ${MARIMOHUB_AUTH_OIDC_EMAIL_VERIFICATION:-required}
+      # Comma-separated operator emails granted admin on every project.
+      MARIMOHUB_SUPER_ADMINS: ${MARIMOHUB_SUPER_ADMINS:-}
+    healthcheck:
+      # Hub image is node:slim (no curl); use node's fetch against the
+      # hub's own health endpoint.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    labels:
+      # Set TRAEFIK_ENABLE=false for pre-cutover test deploys (see README's
+      # "Pre-cutover test deploy (parallel run)") so this stack does not create
+      # a second router for the same Host rule while the old marimo stack is
+      # still running. traefik.enable=false makes Traefik ignore the container
+      # entirely, so the other traefik.* labels need no gating.
+      - "traefik.enable=${TRAEFIK_ENABLE:-true}"
+      - "traefik.http.routers.marimohubtr.rule=Host(`marimo.trashcollector.dev`)"
+      - "traefik.http.routers.marimohubtr.entrypoints=https"
+      - "traefik.http.routers.marimohubtr.tls.certresolver=letsencrypt"
+      - "traefik.http.services.marimohubtr.loadbalancer.server.port=3000"
+      # NOTE: no `traefik.docker.network=dev_lab` / `traefik.http.routers.*.middlewares=authentik@docker`
+      # labels here on purpose:
+      # - the authentik forward-auth middleware is GONE because the hub does
+      #   native OIDC login itself now (double-auth would break the OIDC flow);
+      # - with network_mode: host there is no container network to pin.
+      # The droplet's Traefik is a containerized bridge container (confirmed),
+      # so it cannot reach the hub on :3000 without a fix — see the "Traefik
+      # networking caveat" in README.md (required fix + pre-cutover check)
+      # before relying on this route.
